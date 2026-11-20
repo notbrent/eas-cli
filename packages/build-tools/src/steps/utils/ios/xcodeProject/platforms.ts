@@ -1,0 +1,37 @@
+export interface ApplePlatform {
+  name: string;
+  deviceSdk: string;
+  simulatorSdk: string;
+}
+
+export const IOS_PLATFORM: ApplePlatform = {
+  name: 'iOS',
+  deviceSdk: 'iphoneos',
+  simulatorSdk: 'iphonesimulator',
+};
+
+const XCODE_BUILDER_PLATFORMS: readonly ApplePlatform[] = [
+  IOS_PLATFORM,
+  { name: 'tvOS', deviceSdk: 'appletvos', simulatorSdk: 'appletvsimulator' },
+  { name: 'visionOS', deviceSdk: 'xros', simulatorSdk: 'xrsimulator' },
+  { name: 'watchOS', deviceSdk: 'watchos', simulatorSdk: 'watchsimulator' },
+];
+
+export function findApplePlatforms(
+  supportedPlatforms: string | undefined,
+  { simulator }: { simulator: boolean }
+): ApplePlatform[] {
+  const sdks = supportedPlatforms?.split(' ') ?? [];
+  return XCODE_BUILDER_PLATFORMS.filter(platform =>
+    sdks.includes(simulator ? platform.simulatorSdk : platform.deviceSdk)
+  );
+}
+
+export function getSdkAndDestination(
+  platform: ApplePlatform,
+  { simulator }: { simulator: boolean }
+): { sdk: string; destination: string } {
+  return simulator
+    ? { sdk: platform.simulatorSdk, destination: `generic/platform=${platform.name} Simulator` }
+    : { sdk: platform.deviceSdk, destination: `generic/platform=${platform.name}` };
+}
