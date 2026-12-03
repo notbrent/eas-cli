@@ -1,6 +1,5 @@
 import type { bunyan } from '@expo/logger';
 import type { BuildStepEnv } from '@expo/steps';
-import spawn from '@expo/turtle-spawn';
 
 import type { CustomBuildContext } from '../../customBuildContext';
 import { IosSimulatorUtils, type IosSimulatorUuid } from '../../utils/IosSimulatorUtils';
@@ -12,10 +11,6 @@ import {
 import { waitForWarmSimulatorCleanupAsync } from '../../utils/warmSimulatorCleanup';
 import type { DeviceSessionServer } from './deviceSessionHost';
 import { type LocalEgressHandoff, buildLocalEgressSimulatorBootEnvironment } from './localEgress';
-import {
-  resolveLocalEgressServeSimBootEnvironmentAsync,
-  startLocalEgressGuardRelayAsync,
-} from './localEgressGuard';
 import { assertResidentEgressSupportedAsync, residentEgressVersion } from './residentEgressSupport';
 import {
   fetchWebPreviewTurnArgsAsync,
@@ -49,11 +44,8 @@ export async function createColdIosSessionAsync(
   }
 ): Promise<DeviceSessionServer> {
   const egressUdid = iosSimulatorUdid ?? attachedEgressUdid;
-  const pinnedVersion =
-    recoverResidentEgress || (localEgress && iosSimulatorUdid)
-      ? residentEgressVersion(env)
-      : undefined;
-  const requestedResident = recoverResidentEgress || pinnedVersion !== undefined;
+  const requestedResident = localEgress !== undefined || recoverResidentEgress;
+  const pinnedVersion = requestedResident ? residentEgressVersion(env) : undefined;
   if (requestedResident && !pinnedVersion) {
     throw new Error(
       'Set SERVE_SIM_RESIDENT_EGRESS_VERSION to a compatible exact serve-sim version for local iOS egress.'
@@ -69,28 +61,34 @@ export async function createColdIosSessionAsync(
   signal?.throwIfAborted();
   const matchesRetiredDevice =
     retired !== undefined && retired.udid.toUpperCase() === egressUdid?.toUpperCase();
-  const residentVersion =
+  const serveSimVersion =
     pinnedVersion ?? (matchesRetiredDevice ? residentEgressVersion(env) : undefined);
-  if (matchesRetiredDevice && retired.serveSimVersion !== residentVersion) {
+  if (matchesRetiredDevice && retired.serveSimVersion !== serveSimVersion) {
     throw new Error('The launcher and worker do not share a resident serve-sim version.');
   }
-  const acceptsResidentVersion = packageVersion === undefined || packageVersion === residentVersion;
-  if (!acceptsResidentVersion && (recoverResidentEgress || matchesRetiredDevice)) {
+  if (serveSimVersion && packageVersion !== undefined && packageVersion !== serveSimVersion) {
     throw new Error('The requested serve-sim version differs from the resident egress version.');
   }
-  // Automatic enrollment keeps the legacy guard when a fresh session requests another selector.
-  const serveSimVersion = acceptsResidentVersion ? residentVersion : undefined;
   const turnArgs = await fetchWebPreviewTurnArgsAsync(ctx, { logger });
   const port = await findAvailablePortAsync();
-  const usesLegacyEgressGuard = localEgress !== undefined && !!egressUdid && !serveSimVersion;
   return {
     port,
     serveSimVersion,
-    usesLegacyEgressGuard,
     turnArgs: Promise.resolve(turnArgs),
     requiresPreviewRetirement: false,
     async startAsync({ command, args, env, logger, signal, secrets, stopGracePeriodMs }) {
       signal?.throwIfAborted();
+      if (attachedEgressUdid && !iosSimulatorUdid) {
+        const device = await IosSimulatorUtils.getDeviceAsync({
+          udid: attachedEgressUdid as IosSimulatorUuid,
+          env,
+          signal,
+        });
+        signal?.throwIfAborted();
+        if (device?.state !== 'Booted') {
+          throw new Error('The local egress Simulator stopped before the preview could attach.');
+        }
+      }
       if (serveSimVersion) {
         const execution = resolvePackageExec(
           resolveConfiguredPackageManager(env, PackageManager.NPM),
@@ -101,45 +99,6 @@ export async function createColdIosSessionAsync(
         args = [...args, localEgress ? '--enable' : '--disable', 'egressGuard'];
         if (localEgress) {
           env = { ...env, ...buildLocalEgressSimulatorBootEnvironment(localEgress.port) };
-        }
-      } else if (usesLegacyEgressGuard && iosSimulatorUdid) {
-        const bootEnv = await resolveLocalEgressServeSimBootEnvironmentAsync();
-        signal?.throwIfAborted();
-        if (!bootEnv) {
-          throw new Error('The local iOS egress handoff disappeared before boot.');
-        }
-        const device = await IosSimulatorUtils.getDeviceAsync({
-          udid: iosSimulatorUdid as IosSimulatorUuid,
-          env,
-          signal,
-        });
-        signal?.throwIfAborted();
-        if (pinnedVersion && device?.state !== 'Shutdown') {
-          throw new Error(
-            `Local iOS egress with a different serve-sim version requires a shut-down Simulator. Use package_version ${pinnedVersion} or select a Simulator that is shut down.`
-          );
-        }
-        if (device && device.state !== 'Shutdown') {
-          logger.info(`Shutting down ${iosSimulatorUdid} to apply the local egress guard at boot.`);
-          try {
-            await spawn('xcrun', ['simctl', 'shutdown', iosSimulatorUdid], { env, logger, signal });
-          } catch (error) {
-            signal?.throwIfAborted();
-            throw error;
-          }
-        }
-        signal?.throwIfAborted();
-        await startLocalEgressGuardRelayAsync({ logger });
-        env = { ...env, ...bootEnv };
-      } else if (usesLegacyEgressGuard && attachedEgressUdid) {
-        const device = await IosSimulatorUtils.getDeviceAsync({
-          udid: attachedEgressUdid as IosSimulatorUuid,
-          env,
-          signal,
-        });
-        signal?.throwIfAborted();
-        if (device?.state !== 'Booted') {
-          throw new Error('The local egress Simulator stopped before the preview could attach.');
         }
       }
       signal?.throwIfAborted();

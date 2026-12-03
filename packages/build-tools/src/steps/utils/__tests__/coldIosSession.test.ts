@@ -5,17 +5,12 @@ import { createColdIosSessionAsync } from '../coldIosSession';
 import { spawnDetached } from '../remoteDeviceRunSession';
 import { IosSimulatorUtils } from '../../../utils/IosSimulatorUtils';
 import { readLocalEgressHandoffAsync } from '../localEgress';
-import {
-  resolveLocalEgressServeSimBootEnvironmentAsync,
-  startLocalEgressGuardRelayAsync,
-} from '../localEgressGuard';
 import { runSimulatorLauncherAsync, stopWarmSimulatorAsync } from '../../../utils/warmSimulator';
 import { WarmSessionAdoptionError, runOnWarmIosSimulatorAsync } from '../warmDeviceSessionHost';
 
 jest.mock('@expo/turtle-spawn');
 jest.mock('../../../utils/IosSimulatorUtils');
 jest.mock('../../../utils/warmSimulator');
-jest.mock('../localEgressGuard');
 jest.mock('../localEgress', () => ({
   ...jest.requireActual('../localEgress'),
   readLocalEgressHandoffAsync: jest.fn(),
@@ -122,50 +117,26 @@ it.each([undefined, UDID])('preserves ordinary attach with device selection %s',
   expect(IosSimulatorUtils.getDeviceAsync).not.toHaveBeenCalled();
 });
 
-it.each([{}, { recoverResidentEgress: true }, { packageVersion: '0.20.0' }])(
-  'uses the configured CLI and boot proxy for cold egress with options %j',
-  async options => {
-    await startServerAsync(undefined, residentEnv, {
-      ...options,
-      localEgress: handoff,
-    });
-    expect(spawn).toHaveBeenCalledWith(
-      'npx',
-      ['--yes', '@expo/serve-sim@0.20.0', '--egress-guard-support'],
-      expect.anything()
-    );
-    expect(spawnDetached).toHaveBeenCalledWith(
-      expect.objectContaining({
-        args: [UDID, '--require-token', '--enable', 'egressGuard'],
-        env: expect.objectContaining({ SIMCTL_CHILD_HTTP_PROXY: expect.stringContaining(':8899') }),
-      })
-    );
-    expect(IosSimulatorUtils.getDeviceAsync).not.toHaveBeenCalled();
-  }
-);
-
-it('preserves attaching to a Simulator prepared by the legacy boot step', async () => {
-  await startServerAsync(undefined, residentEnv, {
-    iosSimulatorUdid: undefined,
-    localEgress: handoff,
-  });
-  expect(spawnDetached).toHaveBeenCalled();
-  expect(spawn).not.toHaveBeenCalled();
-  expect(resolveLocalEgressServeSimBootEnvironmentAsync).not.toHaveBeenCalled();
+it('uses the configured compatible CLI and passes the proxy to a cold egress boot', async () => {
+  await startServerAsync(undefined, residentEnv, { localEgress: handoff });
+  expect(spawn).toHaveBeenCalledWith(
+    'npx',
+    ['--yes', '@expo/serve-sim@0.20.0', '--egress-guard-support'],
+    expect.anything()
+  );
+  expect(spawnDetached).toHaveBeenCalledWith(
+    expect.objectContaining({
+      args: [UDID, '--require-token', '--enable', 'egressGuard'],
+      env: expect.objectContaining({ SIMCTL_CHILD_HTTP_PROXY: expect.stringContaining(':8899') }),
+    })
+  );
+  expect(IosSimulatorUtils.getDeviceAsync).not.toHaveBeenCalled();
 });
 
 it.each([
-  [{}, { recoverResidentEgress: true, localEgress: handoff }, 'SERVE_SIM_RESIDENT_EGRESS_VERSION'],
-  [
-    residentEnv,
-    { recoverResidentEgress: true, localEgress: handoff, iosSimulatorUdid: undefined },
-    'explicit Simulator',
-  ],
-  [
-    residentEnv,
-    { recoverResidentEgress: true, localEgress: handoff, packageVersion: '0.14.0' },
-    'version differs',
-  ],
+  [{}, { localEgress: handoff }, 'SERVE_SIM_RESIDENT_EGRESS_VERSION'],
+  [residentEnv, { localEgress: handoff, iosSimulatorUdid: undefined }, 'explicit Simulator'],
+  [residentEnv, { localEgress: handoff, packageVersion: '0.14.0' }, 'version differs'],
 ] as const)('refuses incompatible local egress before startup: %s', async (env, opts, message) => {
   await expect(startServerAsync(undefined, env, opts)).rejects.toThrow(message);
   expect(spawnDetached).not.toHaveBeenCalled();
@@ -174,9 +145,9 @@ it.each([
 
 it('does not boot after an incompatible CLI probe', async () => {
   jest.mocked(spawn).mockResolvedValueOnce({ stdout: 'old-cli' } as never);
-  await expect(
-    startServerAsync(undefined, residentEnv, { recoverResidentEgress: true, localEgress: handoff })
-  ).rejects.toThrow('does not support resident egress');
+  await expect(startServerAsync(undefined, residentEnv, { localEgress: handoff })).rejects.toThrow(
+    'does not support resident egress'
+  );
   expect(spawnDetached).not.toHaveBeenCalled();
 });
 
@@ -217,7 +188,6 @@ it('refuses another serve-sim selector for a verified retired resident device', 
   await expect(
     startServerAsync(undefined, residentEnv, { localEgress: handoff, packageVersion: 'latest' })
   ).rejects.toThrow('version differs');
-  expect(resolveLocalEgressServeSimBootEnvironmentAsync).not.toHaveBeenCalled();
   expect(spawnDetached).not.toHaveBeenCalled();
 });
 
@@ -229,10 +199,7 @@ it('preserves cancellation during CLI probing', async () => {
     return Promise.reject(new Error('Spawn aborted')) as ReturnType<typeof spawn>;
   });
   await expect(
-    startServerAsync(controller.signal, residentEnv, {
-      recoverResidentEgress: true,
-      localEgress: handoff,
-    })
+    startServerAsync(controller.signal, residentEnv, { localEgress: handoff })
   ).rejects.toBe(stopped);
   expect(spawnDetached).not.toHaveBeenCalled();
 });
@@ -257,59 +224,17 @@ it('retries the same warmed device with explicit pass-through after stopping it'
   );
 });
 
-it('does not start an attached legacy preview if its Simulator stopped', async () => {
+it('does not start a resident preview if the attached Simulator stopped', async () => {
   await expect(
-    startServerAsync(
-      undefined,
-      { EAS_USE_WARM_SIMULATOR: '1' },
-      {
-        iosSimulatorUdid: undefined,
-        attachedEgressUdid: UDID,
-        localEgress: handoff,
-      }
-    )
+    startServerAsync(undefined, residentEnv, {
+      iosSimulatorUdid: undefined,
+      attachedEgressUdid: UDID,
+      localEgress: handoff,
+    })
   ).rejects.toThrow('stopped before the preview could attach');
   expect(spawnDetached).not.toHaveBeenCalled();
   expect(spawn).not.toHaveBeenCalled();
 });
-
-it.each([{ state: 'Booted' }, null])(
-  'does not start the legacy guard with a different version when shutdown is unconfirmed (%j)',
-  async device => {
-    jest.mocked(IosSimulatorUtils.getDeviceAsync).mockResolvedValueOnce(device as never);
-    jest
-      .mocked(resolveLocalEgressServeSimBootEnvironmentAsync)
-      .mockResolvedValueOnce({ SERVE_SIM_ADDITIONAL_DYLIBS: '/test/legacy-guard.dylib' });
-    await expect(
-      startServerAsync(undefined, residentEnv, { localEgress: handoff, packageVersion: 'latest' })
-    ).rejects.toThrow('Use package_version 0.20.0');
-    expect(spawn).not.toHaveBeenCalled();
-    expect(spawnDetached).not.toHaveBeenCalled();
-    expect(startLocalEgressGuardRelayAsync).not.toHaveBeenCalled();
-  }
-);
-
-it.each(['Shutdown', 'Booted'])(
-  'preserves legacy guard setup on a %s Simulator without a resident pin',
-  async state => {
-    jest.mocked(IosSimulatorUtils.getDeviceAsync).mockResolvedValueOnce({ state } as never);
-    const legacyBootEnv = { SERVE_SIM_ADDITIONAL_DYLIBS: '/test/legacy-guard.dylib' };
-    jest.mocked(resolveLocalEgressServeSimBootEnvironmentAsync).mockResolvedValue(legacyBootEnv);
-    await startServerAsync(undefined, { EAS_USE_WARM_SIMULATOR: '1' }, { localEgress: handoff });
-    if (state === 'Booted') {
-      expect(spawn).toHaveBeenCalledWith('xcrun', ['simctl', 'shutdown', UDID], expect.anything());
-    } else {
-      expect(spawn).not.toHaveBeenCalled();
-    }
-    expect(startLocalEgressGuardRelayAsync).toHaveBeenCalledTimes(1);
-    expect(spawnDetached).toHaveBeenCalledWith(
-      expect.objectContaining({
-        args: [UDID, '--require-token'],
-        env: expect.objectContaining(legacyBootEnv),
-      })
-    );
-  }
-);
 
 it('stops a compatible resident boot before falling back for only a tool version mismatch', async () => {
   const retry = jest.fn(async (_warm, _version, udid) => {
