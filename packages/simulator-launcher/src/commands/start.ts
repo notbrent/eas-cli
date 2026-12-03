@@ -12,7 +12,11 @@ import {
   commands,
   stopProcessAndDescendantsAsync,
 } from '../utils/processes';
-import { startServeSim, waitForServeSimReadyAsync } from '../utils/serveSim';
+import {
+  prepareResidentEgressVersionAsync,
+  startServeSim,
+  waitForServeSimReadyAsync,
+} from '../utils/serveSim';
 import {
   disableApsdAsync,
   listAvailableSimulatorsAsync,
@@ -113,6 +117,18 @@ export async function runWarmSimulatorSessionAsync(
     signal,
     warmup,
     throwIfStoppingAsync,
+    async recordResidentIntentAsync(device, serveSimVersion) {
+      await updateLauncherStateAsync(
+        bootUuid,
+        state => ({
+          ...requireOwnedState(state, 'starting'),
+          device,
+          serveSimVersion,
+          residentEgress: true,
+        }),
+        signal
+      );
+    },
     onPreparationFailure(error) {
       if (!signal.aborted) {
         sessionError = error;
@@ -267,11 +283,13 @@ export function createWarmSimulatorSession({
   signal: parentSignal,
   warmup = false,
   throwIfStoppingAsync,
+  recordResidentIntentAsync,
   onPreparationFailure,
 }: {
   signal: AbortSignal;
   warmup?: boolean;
   throwIfStoppingAsync(): Promise<void>;
+  recordResidentIntentAsync(device: SimulatorDevice, serveSimVersion: string): Promise<void>;
   onPreparationFailure(error: unknown): void;
 }): WarmSimulatorSession {
   const lifetime = new AbortController();
@@ -379,6 +397,10 @@ export function createWarmSimulatorSession({
     availableDevices = await listAvailableSimulatorsAsync(signal);
     signal.throwIfAborted();
     warmDevices = selectWarmupSimulators(availableDevices, process.env.EXPO_SIMULATOR_DEVICE);
+    const residentEgressVersion = await prepareResidentEgressVersionAsync(
+      warmDevices.length,
+      signal
+    );
     const controllerStartTime = (
       await commands.runAsync('ps', ['-p', String(process.pid), '-o', 'lstart='], signal)
     ).trim();
@@ -389,10 +411,16 @@ export function createWarmSimulatorSession({
       );
     }
     const first = warmDevices[0];
+    if (residentEgressVersion) {
+      // Stop may complete before the server becomes ready. Keep its exact target for cold recovery.
+      await recordResidentIntentAsync(first, residentEgressVersion);
+      await throwIfStoppingAsync();
+    }
     // serve-sim owns all boot/selection work, including partial boots during failed adoption.
     server = startServeSim(
       warmDevices.map(device => device.udid),
-      signal
+      signal,
+      residentEgressVersion
     );
     for (const device of warmDevices) {
       ownedDevices.add(device.udid);
@@ -423,6 +451,9 @@ export function createWarmSimulatorSession({
     }
     info = {
       ...versions,
+      ...(residentEgressVersion
+        ? { serveSimVersion: residentEgressVersion, residentEgress: true }
+        : {}),
       device: first,
       server: serverInfo,
       controllerPid: process.pid,
@@ -472,6 +503,9 @@ export function createWarmSimulatorSession({
       const selected = input.requestedDevice
         ? await resolveDeviceAsync(input.requestedDevice)
         : warmDevices[0];
+      if (info.residentEgress && selected.udid !== info.server.startupDevice) {
+        throw new Error('The requested device does not match the resident warm Simulator.');
+      }
       ownedDevices.add(selected.udid);
       const requestedTool = warmTools.find(tool => tool.name === input.engine);
       const sameDevice = selected.udid === warmDevices[0].udid;
